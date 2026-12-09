@@ -522,9 +522,7 @@ pub fn validate_trade_request(r: &TradeRequest) -> Result<()> {
             if r.position == 0 {
                 return bad("position required for SLTP");
             }
-            if r.sl == 0.0 && r.tp == 0.0 {
-                return bad("SL or TP required for SLTP");
-            }
+            // sl == tp == 0 is valid: it clears both stops.
         }
         TradeAction::Modify | TradeAction::Remove => {
             if r.order == 0 {
