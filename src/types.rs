@@ -203,6 +203,7 @@ pub struct TradePosition {
     pub price_current: f64,
     pub price_sl: f64,
     pub price_tp: f64,
+    pub commission: f64,
     pub swap: f64,
     pub profit: f64,
     pub symbol: String,
@@ -266,4 +267,99 @@ pub struct BookInfo {
     pub price: f64,
     pub volume: i64,
     pub volume_real: f64,
+}
+
+/// `MqlTradeRequest`. Wire size 232 bytes (go-mt5 trading.go).
+#[derive(Debug, Clone)]
+pub struct TradeRequest {
+    pub action: crate::enums::TradeAction,
+    pub magic: i64,
+    pub order: i64,
+    pub symbol: String,
+    pub volume: f64,
+    pub price: f64,
+    pub stoplimit: f64,
+    pub sl: f64,
+    pub tp: f64,
+    pub deviation: u64,
+    pub r#type: crate::enums::OrderType,
+    pub type_filling: crate::enums::OrderFilling,
+    pub type_time: crate::enums::OrderTime,
+    pub expiration: i64,
+    pub comment: String,
+    pub position: i64,
+    pub position_by: i64,
+}
+
+impl TradeRequest {
+    /// Market/pending request skeleton; fill the remaining fields as needed.
+    #[must_use]
+    pub fn new(action: crate::enums::TradeAction, symbol: impl Into<String>) -> Self {
+        Self {
+            action,
+            magic: 0,
+            order: 0,
+            symbol: symbol.into(),
+            volume: 0.0,
+            price: 0.0,
+            stoplimit: 0.0,
+            sl: 0.0,
+            tp: 0.0,
+            deviation: 0,
+            r#type: crate::enums::OrderType::Buy,
+            type_filling: crate::enums::OrderFilling::Fok,
+            type_time: crate::enums::OrderTime::Gtc,
+            expiration: 0,
+            comment: String::new(),
+            position: 0,
+            position_by: 0,
+        }
+    }
+}
+
+/// `MqlTradeResult`.
+#[derive(Debug, Clone)]
+pub struct TradeResult {
+    pub retcode: u32,
+    pub deal: i64,
+    pub order: i64,
+    pub volume: f64,
+    pub price: f64,
+    pub bid: f64,
+    pub ask: f64,
+    pub comment: String,
+    pub request_id: u32,
+    pub retcode_external: i32,
+}
+
+impl TradeResult {
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        matches!(
+            self.retcode,
+            crate::enums::retcode::DONE
+                | crate::enums::retcode::PLACED
+                | crate::enums::retcode::DONE_PARTIAL
+        )
+    }
+}
+
+/// `MqlTradeCheckResult`.
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    pub retcode: u32,
+    pub balance: f64,
+    pub equity: f64,
+    pub profit: f64,
+    pub margin: f64,
+    pub margin_free: f64,
+    pub margin_level: f64,
+    pub comment: String,
+}
+
+impl CheckResult {
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.retcode == crate::enums::retcode::CHECK_OK
+    }
 }

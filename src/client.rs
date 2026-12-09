@@ -1,31 +1,101 @@
+//! High-level client mirroring the MetaTrader5 Python API.
+//!
+//! Request encoding uses the internal `codec::Writer`; responses are decoded in
+//! the internal `decode` module. Command ids follow go-mt5 `internal/protocol/commands.go`.
+
+use crate::codec::Writer;
+use crate::decode;
+use crate::enums::{CopyTicksFlag, OrderType, Timeframe, TradeAction};
 use crate::error::{Mt5Error, Result};
 use crate::protocol::NamedPipeClient;
 use crate::types::*;
 
+mod cmd {
+    pub const INITIALIZE: u32 = 4;
+    pub const LOGIN: u32 = 100;
+    pub const COPY_TICKS_FROM: u32 = 104;
+    pub const COPY_TICKS_RANGE: u32 = 105;
+    pub const COPY_RATES_FROM: u32 = 106;
+    pub const COPY_RATES_RANGE: u32 = 107;
+    pub const COPY_RATES_FROM_POS: u32 = 108;
+    pub const POSITIONS_TOTAL: u32 = 120;
+    pub const POSITIONS_GET: u32 = 121;
+    pub const POSITIONS_GET_BY_SYMBOL: u32 = 122;
+    pub const POSITIONS_GET_BY_TICKET: u32 = 123;
+    pub const ORDERS_TOTAL: u32 = 130;
+    pub const ORDERS_GET: u32 = 131;
+    pub const ORDERS_GET_BY_SYMBOL: u32 = 132;
+    pub const ORDERS_GET_BY_TICKET: u32 = 133;
+    pub const HISTORY_ORDERS_TOTAL: u32 = 140;
+    pub const HISTORY_ORDERS_GET: u32 = 141;
+    pub const HISTORY_ORDERS_GET_BY_SYMBOL: u32 = 142;
+    pub const HISTORY_ORDERS_GET_BY_TICKET: u32 = 143;
+    pub const HISTORY_DEALS_TOTAL: u32 = 150;
+    pub const HISTORY_DEALS_GET: u32 = 151;
+    pub const HISTORY_DEALS_GET_BY_SYMBOL: u32 = 152;
+    pub const HISTORY_DEALS_GET_BY_TICKET: u32 = 153;
+    pub const ORDER_CHECK: u32 = 160;
+    pub const ORDER_SEND: u32 = 161;
+    pub const SYMBOL_INFO: u32 = 170;
+    pub const SYMBOL_SELECT: u32 = 171;
+    pub const SYMBOL_INFO_TICK: u32 = 172;
+    pub const SYMBOLS_TOTAL: u32 = 173;
+    pub const SYMBOLS_GET: u32 = 174;
+    pub const SYMBOLS_GET_BY_GROUP: u32 = 175;
+    pub const TERMINAL_INFO: u32 = 180;
+    pub const ACCOUNT_INFO: u32 = 190;
+    pub const MARKET_BOOK_ADD: u32 = 191;
+    pub const MARKET_BOOK_RELEASE: u32 = 192;
+    pub const MARKET_BOOK_GET: u32 = 193;
+}
+
+const TRADE_REQUEST_SLOT_BYTES: usize = 64;
+
+/// Filter for `positions_get` / `orders_get` (ticket wins over symbol).
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Filter<'a> {
+    #[default]
+    All,
+    Symbol(&'a str),
+    Ticket(i64),
+}
+
 pub struct Mt5Client {
     pipe: Option<NamedPipeClient>,
     build: i32,
+    last_error: std::cell::RefCell<Option<(i32, String)>>,
+}
+
+impl Default for Mt5Client {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Mt5Client {
+    #[must_use]
     pub fn new() -> Self {
-        Self { pipe: None, build: 0 }
+        Self {
+            pipe: None,
+            build: 0,
+            last_error: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// Terminal build reported by `initialize` (0 before connecting).
+    #[must_use]
+    pub fn build(&self) -> i32 {
+        self.build
     }
 
     pub fn initialize(&mut self, pipe_name: Option<&str>) -> Result<()> {
         self.pipe = Some(NamedPipeClient::new(pipe_name)?);
-        
-        let pipe = self.pipe()?;
-        let mut data = Vec::new();
-        data.extend_from_slice(&3u32.to_le_bytes());
-        data.extend_from_slice(&encode_string("Go"));
-        
-        let resp = pipe.send(4, &data)?;
-        if resp.len() >= 4 {
-            let build = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+        let mut w = Writer::new();
+        w.u32(3).string("Go");
+        let resp = self.call(cmd::INITIALIZE, w)?;
+        if let Ok(build) = decode::total(&resp, "initialize") {
             self.build = build as i32;
         }
-        
         Ok(())
     }
 
@@ -34,230 +104,49 @@ impl Mt5Client {
     }
 
     fn pipe(&self) -> Result<&NamedPipeClient> {
-        self.pipe
-            .as_ref()
-            .ok_or(Mt5Error::NotInitialized)
+        self.pipe.as_ref().ok_or(Mt5Error::NotInitialized)
     }
 
+    fn call(&self, cmd: u32, w: Writer) -> Result<Vec<u8>> {
+        self.record(self.pipe()?.send(cmd, &w.into_bytes()))
+    }
+
+    fn call_empty(&self, cmd: u32) -> Result<Vec<u8>> {
+        self.record(self.pipe()?.send(cmd, &[]))
+    }
+
+    fn record<T>(&self, res: Result<T>) -> Result<T> {
+        if let Err(e) = &res {
+            *self.last_error.borrow_mut() = Some((-1, e.to_string()));
+        }
+        res
+    }
+
+    fn symbol_writer(symbol: &str) -> Writer {
+        let mut w = Writer::new();
+        w.string(symbol);
+        w
+    }
+
+    /// Raw escape hatch: send any command id with pre-encoded parameters.
+    pub fn send_raw_command(&self, cmd: u32, data: &[u8]) -> Result<Vec<u8>> {
+        self.pipe()?.send(cmd, data)
+    }
+
+    // ---- account / terminal ------------------------------------------------
+
     pub fn login(&self, login: i64, password: &str, server: &str) -> Result<()> {
-        let pipe = self.pipe()?;
-        let mut data = Vec::new();
-        data.extend_from_slice(&login.to_le_bytes());
-        data.extend_from_slice(&encode_string(password));
-        data.extend_from_slice(&encode_string(server));
-
-        let resp = pipe.send(4, &data)?;
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        if status != 0 {
-            return Err(Mt5Error::CommandFailed {
-                cmd: 4,
-                error: format!("Login failed with status: {}", status),
-            });
-        }
-
-        Ok(())
+        let mut w = Writer::new();
+        w.i64(login).string(password).string(server);
+        self.call(cmd::LOGIN, w).map(drop)
     }
 
     pub fn account_info(&self) -> Result<AccountInfo> {
-        let pipe = self.pipe()?;
-        let resp = pipe.send(190, &[])?;
-
-        if resp.len() < 8 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let mut reader = Reader::new(&resp);
-
-        // 按照 Python 输出和二进制数据验证的精确位置解析
-        // Pos 0-7: login (i64)
-        let login = reader.read_i64();
-        
-        // Pos 8-11: trade_mode (i32)
-        let trade_mode = reader.read_i32() as i64;
-        
-        // Pos 12-15: leverage (i32)
-        let leverage = reader.read_i32() as i64;
-        
-        // Pos 16-19: limit_orders (i32)
-        let limit_orders = reader.read_i32() as i64;
-        
-        // Pos 20-23: margin_so_mode (i32)
-        let margin_so_mode = reader.read_i32() as i64;
-        
-        // Pos 24: trade_allowed (bool, 1字节)
-        let trade_allowed = reader.read_bool1();
-        
-        // Pos 25: trade_expert (bool, 1字节)
-        let trade_expert = reader.read_bool1();
-        
-        // Pos 26-29: margin_mode (i32)
-        let margin_mode = reader.read_i32() as i64;
-        
-        // Pos 30-33: currency_digits (i32)
-        let currency_digits = reader.read_i32() as i64;
-        
-        // Pos 34: fifo_close (bool, 1字节)
-        let fifo_close = reader.read_bool1();
-
-        // Pos 35-42: balance (f64)
-        let balance = reader.read_f64();
-        
-        // Pos 43-50: credit (f64)
-        let credit = reader.read_f64();
-        
-        // Pos 51-58: profit (f64)
-        let profit = reader.read_f64();
-        
-        // Pos 59-66: equity (f64)
-        let equity = reader.read_f64();
-        
-        // Pos 67-74: margin (f64)
-        let margin = reader.read_f64();
-        
-        // Pos 75-82: margin_free (f64)
-        let free_margin = reader.read_f64();
-        
-        // Pos 83-90: margin_level (f64)
-        let margin_level = reader.read_f64();
-        
-        // Pos 91-98: margin_so_call (f64)
-        let margin_so_call = reader.read_f64();
-        
-        // Pos 99-106: margin_so_so (f64)
-        let margin_so_so = reader.read_f64();
-        
-        // Pos 107-114: margin_initial (f64)
-        let margin_initial = reader.read_f64();
-        
-        // Pos 115-122: margin_maintenance (f64)
-        let margin_maintenance = reader.read_f64();
-        
-        // Pos 123-130: assets (f64)
-        let assets = reader.read_f64();
-        
-        // Pos 131-138: liabilities (f64)
-        let liabilities = reader.read_f64();
-        
-        // Pos 139-146: commission_blocked (f64)
-        let commission_blocked = reader.read_f64();
-
-        // 读取字符串字段 (从 pos 147 开始)
-        let strings_offset = 147;
-        if strings_offset >= resp.len() {
-            return Err(Mt5Error::InvalidResponse(format!(
-                "Response too short for strings: {} < {}",
-                resp.len(),
-                strings_offset
-            )));
-        }
-
-        let mut sr = Reader::new(&resp[strings_offset..]);
-        let name = sr.read_fixed_string(256);
-        let server = sr.read_fixed_string(128);
-        let currency = sr.read_fixed_string(64);
-        let company = sr.read_fixed_string(256);
-
-        if sr.has_error() {
-            return Err(Mt5Error::InvalidResponse("Failed to read strings".into()));
-        }
-
-        Ok(AccountInfo {
-            login,
-            trade_mode,
-            leverage,
-            limit_orders,
-            margin_so_mode,
-            trade_allowed,
-            trade_expert,
-            margin_mode,
-            currency_digits,
-            fifo_close,
-            balance,
-            credit,
-            profit,
-            equity,
-            margin,
-            free_margin,
-            margin_level,
-            margin_so_call,
-            margin_so_so,
-            margin_initial,
-            margin_maintenance,
-            assets,
-            liabilities,
-            commission_blocked,
-            name,
-            server,
-            currency,
-            company,
-        })
+        decode::account_info(&self.call_empty(cmd::ACCOUNT_INFO)?)
     }
 
     pub fn terminal_info(&self) -> Result<TerminalInfo> {
-        let pipe = self.pipe()?;
-        let resp = pipe.send(180, &[])?;
-
-        if resp.len() < 40 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let community_account = resp[2] != 0;
-        let community_connection = resp[3] != 0;
-        let connected = resp[6] != 0;
-        let dlls_allowed = resp[7] != 0;
-        let trade_allowed = resp[8] != 0;
-        let trade_api_disabled = resp[9] != 0;
-        let email_enabled = resp[10] != 0;
-        let ftp_enabled = resp[11] != 0;
-        let notifications_enabled = resp[4] != 0;
-        let mqid = resp[5] != 0;
-
-        let build = u16::from_le_bytes([resp[0], resp[1]]) as i64;
-        let max_bars = u32::from_le_bytes([resp[12], resp[13], resp[14], resp[15]]) as i64;
-        let code_page = u16::from_le_bytes([resp[17], resp[18]]) as i64;
-        let ping_last = u16::from_le_bytes([resp[21], resp[22]]) as i64;
-        let community_balance = f64::from_le_bytes([
-            resp[24], resp[25], resp[26], resp[27], resp[28], resp[29], resp[30], resp[31],
-        ]);
-        let retransmission = f64::from_le_bytes([
-            resp[32], resp[33], resp[34], resp[35], resp[36], resp[37], resp[38], resp[39],
-        ]);
-
-        let company = read_string_at_offset(&resp, 41);
-        let name = read_string_at_offset(&resp, 561);
-        let language = read_string_at_offset(&resp, 1081);
-        let path = read_string_at_offset(&resp, 1601);
-        let data_path = read_string_at_offset(&resp, 2121);
-        let common_data_path = read_string_at_offset(&resp, 2641);
-
-        Ok(TerminalInfo {
-            community_account,
-            community_connection,
-            connected,
-            dlls_allowed,
-            trade_allowed,
-            trade_api_disabled,
-            email_enabled,
-            ftp_enabled,
-            notifications_enabled,
-            mqid,
-            build,
-            max_bars,
-            code_page,
-            ping_last,
-            community_balance,
-            retransmission,
-            company,
-            name,
-            language,
-            path,
-            data_path,
-            common_data_path,
-        })
+        decode::terminal_info(&self.call_empty(cmd::TERMINAL_INFO)?)
     }
 
     pub fn version(&self) -> Result<VersionInfo> {
@@ -269,1099 +158,431 @@ impl Mt5Client {
         })
     }
 
+    /// Last error recorded by this client (Python `mt5.last_error`).
+    ///
+    /// Tracked client-side like the Python DLL and go-mt5: sending command 3
+    /// makes build 6380 close the pipe. `(1, "Success")` when nothing failed.
+    pub fn last_error(&self) -> Result<(i32, String)> {
+        Ok(self
+            .last_error
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| (1, "Success".into())))
+    }
+
+    // ---- symbols -----------------------------------------------------------
+
     pub fn symbols_total(&self) -> Result<i64> {
-        let pipe = self.pipe()?;
-        let resp = pipe.send(173, &[])?;
-
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let total = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        Ok(total as i64)
+        decode::total(&self.call_empty(cmd::SYMBOLS_TOTAL)?, "symbols total")
     }
 
-    pub fn symbols_get(&self) -> Result<Vec<SymbolInfo>> {
-        let pipe = self.pipe()?;
-        let resp = pipe.send(174, &[])?;
-
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let mut reader = Reader::new(&resp);
-        let count = reader.read_u32() as usize;
-
-        let mut symbols = Vec::with_capacity(count);
-
-        for _ in 0..count {
-            let sym = Self::decode_symbol_info(&mut reader)?;
-            symbols.push(sym);
-        }
-
-        Ok(symbols)
+    /// All symbols, or those matching a group mask such as `"*USD*"`.
+    pub fn symbols_get(&self, group: Option<&str>) -> Result<Vec<SymbolInfo>> {
+        let resp = match group {
+            Some(g) if !g.is_empty() => {
+                self.call(cmd::SYMBOLS_GET_BY_GROUP, Self::symbol_writer(g))?
+            }
+            _ => self.call_empty(cmd::SYMBOLS_GET)?,
+        };
+        decode::symbols(&resp)
     }
-
-    fn decode_symbol_info(reader: &mut Reader) -> Result<SymbolInfo> {
-    // 严格按照 go-mt5 decodeSymbolInfo 的字段顺序和类型解析
-    // 参考：https://github.com/Mukbeast4/go-mt5/blob/main/symbols.go
-    let custom = reader.read_bool1();
-    let chart_mode = reader.read_u32() as i64;
-    let select = reader.read_bool1();
-    let visible = reader.read_bool1();
-    let session_deals = reader.read_i64();
-    let session_buy_orders = reader.read_i64();
-    let session_sell_orders = reader.read_i64();
-    let volume = reader.read_i64();
-    let volume_high = reader.read_i64();
-    let volume_low = reader.read_i64();
-    let time = reader.read_i64();
-    let digits = reader.read_u32() as i64;
-    let spread = reader.read_u32() as i64;
-    let spread_float = reader.read_bool1();
-    let ticks_book_depth = reader.read_u32() as i64;
-    let trade_calc_mode = reader.read_u32() as i64;
-    let trade_mode = reader.read_u32() as i64;
-    let start_time = reader.read_i64();
-    let expiration_time = reader.read_i64();
-    let trade_stops_level = reader.read_u32() as i64;
-    let trade_freeze_level = reader.read_u32() as i64;
-    let trade_exe_mode = reader.read_u32() as i64;
-    let swap_mode = reader.read_u32() as i64;
-    let swap_rollover3days = reader.read_u32() as i64;
-    let margin_hedged_use_leg = reader.read_bool1();
-    let expiration_mode = reader.read_u32() as i64;
-    let filling_mode = reader.read_u32() as i64;
-    let order_mode = reader.read_u32() as i64;
-    let order_gtc_mode = reader.read_u32() as i64;
-    let option_mode = reader.read_u32() as i64;
-    let option_right = reader.read_u32() as i64;
-    let bid = reader.read_f64();
-    let bid_high = reader.read_f64();
-    let bid_low = reader.read_f64();
-    let ask = reader.read_f64();
-    let ask_high = reader.read_f64();
-    let ask_low = reader.read_f64();
-    let last = reader.read_f64();
-    let last_high = reader.read_f64();
-    let last_low = reader.read_f64();
-    let volume_real = reader.read_f64();
-    let volume_high_real = reader.read_f64();
-    let volume_low_real = reader.read_f64();
-    let option_strike = reader.read_f64();
-    let point = reader.read_f64();
-    let trade_tick_value = reader.read_f64();
-    let trade_tick_value_profit = reader.read_f64();
-    let trade_tick_value_loss = reader.read_f64();
-    let trade_tick_size = reader.read_f64();
-    let trade_contract_size = reader.read_f64();
-    let trade_accrued_interest = reader.read_f64();
-    let trade_face_value = reader.read_f64();
-    let trade_liquidity_rate = reader.read_f64();
-    let volume_min = reader.read_f64();
-    let volume_max = reader.read_f64();
-    let volume_step = reader.read_f64();
-    let volume_limit = reader.read_f64();
-    let swap_long = reader.read_f64();
-    let swap_short = reader.read_f64();
-    let margin_initial = reader.read_f64();
-    let margin_maintenance = reader.read_f64();
-    let session_volume = reader.read_f64();
-    let session_turnover = reader.read_f64();
-    let session_interest = reader.read_f64();
-    let session_buy_orders_volume = reader.read_f64();
-    let session_sell_orders_volume = reader.read_f64();
-    let session_open = reader.read_f64();
-    let session_close = reader.read_f64();
-    let session_aw = reader.read_f64();
-    let session_price_settlement = reader.read_f64();
-    let session_price_limit_min = reader.read_f64();
-    let session_price_limit_max = reader.read_f64();
-    let margin_hedged = reader.read_f64();
-    let price_change = reader.read_f64();
-    let price_volatility = reader.read_f64();
-    let price_theoretical = reader.read_f64();
-    let price_greeks_delta = reader.read_f64();
-    let price_greeks_theta = reader.read_f64();
-    let price_greeks_gamma = reader.read_f64();
-    let price_greeks_vega = reader.read_f64();
-    let price_greeks_rho = reader.read_f64();
-    let price_greeks_omega = reader.read_f64();
-    let price_sensitivity = reader.read_f64();
-
-    // 字符串字段：固定宽度 UTF-16LE 槽（go-mt5 PR#3 验证）
-    // 总字符串区域 = 2432 字节
-    let basis = reader.read_fixed_string(64);
-    let category = reader.read_fixed_string(128);
-    let currency_base = reader.read_fixed_string(32);
-    let currency_profit = reader.read_fixed_string(32);
-    let currency_margin = reader.read_fixed_string(32);
-    let bank = reader.read_fixed_string(512);
-    let description = reader.read_fixed_string(64);
-    let exchange = reader.read_fixed_string(64);
-    let formula = reader.read_fixed_string(1024);
-    let isin = reader.read_fixed_string(32);
-    let page = reader.read_fixed_string(128);
-    let path = reader.read_fixed_string(256);
-    let symbol_name = reader.read_fixed_string(64);
-
-    if reader.has_error() {
-        return Err(Mt5Error::InvalidResponse("Failed to read symbol info".into()));
-    }
-
-    Ok(SymbolInfo {
-        custom,
-        chart_mode,
-        select,
-        visible,
-        session_deals,
-        session_buy_orders,
-        session_sell_orders,
-        volume,
-        volume_high,
-        volume_low,
-        time,
-        digits,
-        spread,
-        spread_float,
-        ticks_book_depth,
-        trade_calc_mode,
-        trade_mode,
-        start_time,
-        expiration_time,
-        trade_stops_level,
-        trade_freeze_level,
-        trade_exe_mode,
-        swap_mode,
-        swap_rollover3days,
-        margin_hedged_use_leg,
-        expiration_mode,
-        filling_mode,
-        order_mode,
-        order_gtc_mode,
-        option_mode,
-        option_right,
-        bid,
-        bidhigh: bid_high,
-        bidlow: bid_low,
-        ask,
-        askhigh: ask_high,
-        asklow: ask_low,
-        last,
-        lasthigh: last_high,
-        lastlow: last_low,
-        volume_real,
-        volumehigh_real: volume_high_real,
-        volumelow_real: volume_low_real,
-        option_strike,
-        point,
-        trade_tick_value,
-        trade_tick_value_profit,
-        trade_tick_value_loss,
-        trade_tick_size,
-        trade_contract_size,
-        trade_accrued_interest,
-        trade_face_value,
-        trade_liquidity_rate,
-        volume_min,
-        volume_max,
-        volume_step,
-        volume_limit,
-        swap_long,
-        swap_short,
-        margin_initial,
-        margin_maintenance,
-        session_volume,
-        session_turnover,
-        session_interest,
-        session_buy_orders_volume,
-        session_sell_orders_volume,
-        session_open,
-        session_close,
-        session_aw,
-        session_price_settlement,
-        session_price_limit_min,
-        session_price_limit_max,
-        margin_hedged,
-        price_change,
-        price_volatility,
-        price_theoretical,
-        price_greeks_delta,
-        price_greeks_theta,
-        price_greeks_gamma,
-        price_greeks_vega,
-        price_greeks_rho,
-        price_greeks_omega,
-        price_sensitivity,
-        basis,
-        category,
-        currency_base,
-        currency_profit,
-        currency_margin,
-        bank,
-        description,
-        exchange,
-        formula,
-        isin,
-        name: symbol_name,
-        page,
-        path,
-    })
-}
 
     pub fn symbol_info(&self, symbol: &str) -> Result<Option<SymbolInfo>> {
-        let pipe = self.pipe()?;
-        let mut data = Vec::new();
-        data.extend_from_slice(&encode_string(symbol));
-        
-        let resp = pipe.send(170, &data)?;
-        
+        let resp = self.call(cmd::SYMBOL_INFO, Self::symbol_writer(symbol))?;
         if resp.is_empty() {
             return Ok(None);
         }
-
-        let mut reader = Reader::new(&resp);
-        let info = Self::decode_symbol_info(&mut reader)?;
-        Ok(Some(info))
+        decode::symbol_info(&resp).map(Some)
     }
 
     pub fn symbol_info_tick(&self, symbol: &str) -> Result<Option<Tick>> {
-        let pipe = self.pipe()?;
-        let mut data = Vec::new();
-        data.extend_from_slice(&encode_string(symbol));
-        
-        let resp = pipe.send(172, &data)?;
-        
+        let resp = self.call(cmd::SYMBOL_INFO_TICK, Self::symbol_writer(symbol))?;
         if resp.is_empty() {
             return Ok(None);
         }
-
-        let mut reader = Reader::new(&resp);
-
-        // 严格按照 go-mt5 decodeTick 的字段顺序和类型解析
-        let time = reader.read_i64();
-        let bid = reader.read_f64();
-        let ask = reader.read_f64();
-        let last = reader.read_f64();
-        let volume = reader.read_u64();
-        let time_msc = reader.read_i64();
-        let flags = reader.read_u32();
-        let volume_real = reader.read_f64();
-
-        if reader.has_error() {
-            return Err(Mt5Error::InvalidResponse("Failed to read tick info".into()));
-        }
-
-        Ok(Some(Tick {
-            time,
-            bid,
-            ask,
-            last,
-            volume,
-            time_msc,
-            flags,
-            volume_real,
-        }))
+        decode::single_tick(&resp).map(Some)
     }
 
     pub fn symbol_select(&self, symbol: &str, enable: bool) -> Result<bool> {
-        let pipe = self.pipe()?;
-        let mut data = Vec::new();
-        data.extend_from_slice(&encode_string(symbol));
-        data.push(if enable { 1u8 } else { 0u8 });
-        
-        let resp = pipe.send(171, &data)?;
-        
-        // 空响应表示成功（MT5只返回8字节的头部，没有额外数据）
+        let mut w = Self::symbol_writer(symbol);
+        w.bool1(enable);
+        let resp = self.call(cmd::SYMBOL_SELECT, w)?;
+        // Empty body (header only) means success.
         if resp.is_empty() {
             return Ok(true);
         }
-        
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let status = i32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        Ok(status != 0)
+        decode::total(&resp, "symbol select").map(|s| s != 0)
     }
 
+    // ---- positions / orders ------------------------------------------------
+
     pub fn positions_total(&self) -> Result<i64> {
-        let pipe = self.pipe()?;
-        let resp = pipe.send(120, &[])?;
+        decode::total(&self.call_empty(cmd::POSITIONS_TOTAL)?, "positions total")
+    }
 
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
+    pub fn positions_get(&self, filter: Filter<'_>) -> Result<Vec<TradePosition>> {
+        let resp = match filter {
+            Filter::All => self.call_empty(cmd::POSITIONS_GET)?,
+            Filter::Symbol(s) => self.call(cmd::POSITIONS_GET_BY_SYMBOL, Self::symbol_writer(s))?,
+            Filter::Ticket(t) => {
+                let mut w = Writer::new();
+                w.i64(t);
+                self.call(cmd::POSITIONS_GET_BY_TICKET, w)?
+            }
+        };
+        if matches!(filter, Filter::Ticket(_)) {
+            return decode::position_by_ticket(&resp);
         }
-
-        let total = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        Ok(total as i64)
+        decode::positions(&resp)
     }
 
     pub fn orders_total(&self) -> Result<i64> {
-        let pipe = self.pipe()?;
-        let resp = pipe.send(130, &[])?;
+        decode::total(&self.call_empty(cmd::ORDERS_TOTAL)?, "orders total")
+    }
 
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
+    pub fn orders_get(&self, filter: Filter<'_>) -> Result<Vec<TradeOrder>> {
+        let resp = match filter {
+            Filter::All => self.call_empty(cmd::ORDERS_GET)?,
+            Filter::Symbol(s) => self.call(cmd::ORDERS_GET_BY_SYMBOL, Self::symbol_writer(s))?,
+            Filter::Ticket(t) => {
+                let mut w = Writer::new();
+                w.i64(t);
+                self.call(cmd::ORDERS_GET_BY_TICKET, w)?
+            }
+        };
+        if matches!(filter, Filter::Ticket(_)) {
+            return decode::order_by_ticket(&resp);
         }
-
-        let total = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        Ok(total as i64)
+        decode::orders(&resp)
     }
 
-    pub fn positions_get(&self, symbol: Option<&str>) -> Result<Vec<TradePosition>> {
-        let pipe = self.pipe()?;
-        let cmd = 121;
+    // ---- market data -------------------------------------------------------
 
-        let mut data = Vec::new();
-        if let Some(sym) = symbol {
-            data.extend_from_slice(&encode_string(sym));
+    fn rates_writer(symbol: &str, timeframe: Timeframe) -> Writer {
+        let mut w = Self::symbol_writer(symbol);
+        w.u32(timeframe.raw());
+        w
+    }
+
+    pub fn copy_rates_from_pos(
+        &self,
+        symbol: &str,
+        timeframe: Timeframe,
+        start_pos: u32,
+        count: u32,
+    ) -> Result<Vec<Rate>> {
+        let mut w = Self::rates_writer(symbol, timeframe);
+        w.u32(start_pos).u32(count);
+        decode::rates(&self.call(cmd::COPY_RATES_FROM_POS, w)?)
+    }
+
+    /// `date_from` in Unix seconds.
+    pub fn copy_rates_from(
+        &self,
+        symbol: &str,
+        timeframe: Timeframe,
+        date_from: i64,
+        count: u32,
+    ) -> Result<Vec<Rate>> {
+        let mut w = Self::rates_writer(symbol, timeframe);
+        w.i64(date_from).u32(count);
+        decode::rates(&self.call(cmd::COPY_RATES_FROM, w)?)
+    }
+
+    /// Dates in Unix seconds.
+    pub fn copy_rates_range(
+        &self,
+        symbol: &str,
+        timeframe: Timeframe,
+        date_from: i64,
+        date_to: i64,
+    ) -> Result<Vec<Rate>> {
+        let mut w = Self::rates_writer(symbol, timeframe);
+        w.i64(date_from).i64(date_to);
+        decode::rates(&self.call(cmd::COPY_RATES_RANGE, w)?)
+    }
+
+    /// `date_from` in Unix seconds; sent as milliseconds (MT5 tick dates are ms).
+    pub fn copy_ticks_from(
+        &self,
+        symbol: &str,
+        date_from: i64,
+        count: u32,
+        flags: CopyTicksFlag,
+    ) -> Result<Vec<Tick>> {
+        let mut w = Self::symbol_writer(symbol);
+        w.i64(date_from.saturating_mul(1000))
+            .u32(count)
+            .u32(flags.raw() as u32);
+        decode::ticks(&self.call(cmd::COPY_TICKS_FROM, w)?)
+    }
+
+    /// Dates in Unix seconds; sent as milliseconds.
+    pub fn copy_ticks_range(
+        &self,
+        symbol: &str,
+        date_from: i64,
+        date_to: i64,
+        flags: CopyTicksFlag,
+    ) -> Result<Vec<Tick>> {
+        let mut w = Self::symbol_writer(symbol);
+        w.i64(date_from.saturating_mul(1000))
+            .i64(date_to.saturating_mul(1000))
+            .u32(flags.raw() as u32);
+        decode::ticks(&self.call(cmd::COPY_TICKS_RANGE, w)?)
+    }
+
+    // ---- history -----------------------------------------------------------
+
+    fn range_writer(from: i64, to: i64) -> Writer {
+        let mut w = Writer::new();
+        w.i64(from).i64(to);
+        w
+    }
+
+    fn history_call(
+        &self,
+        base: [u32; 3],
+        from: i64,
+        to: i64,
+        filter: Filter<'_>,
+    ) -> Result<Vec<u8>> {
+        match filter {
+            Filter::All => self.call(base[0], Self::range_writer(from, to)),
+            // 142/152 close the pipe on build 6380: fetch the range, filter locally.
+            Filter::Symbol(_) => self.call(base[0], Self::range_writer(from, to)),
+            Filter::Ticket(t) => {
+                let mut w = Writer::new();
+                w.i64(t);
+                self.call(base[2], w)
+            }
         }
-
-        let resp = pipe.send(cmd, &data)?;
-        parse_positions_response(&resp)
-    }
-
-    pub fn orders_get(&self, symbol: Option<&str>) -> Result<Vec<TradeOrder>> {
-        let pipe = self.pipe()?;
-        let cmd = 131;
-
-        let mut data = Vec::new();
-        if let Some(sym) = symbol {
-            data.extend_from_slice(&encode_string(sym));
-        }
-
-        let resp = pipe.send(cmd, &data)?;
-        parse_orders_response(&resp)
-    }
-
-    pub fn send_raw_command(&self, cmd: u32, data: &[u8]) -> Result<Vec<u8>> {
-        let pipe = self.pipe()?;
-        pipe.send(cmd, data)
-    }
-
-    pub fn copy_rates_from_pos(&self, symbol: &str, timeframe: i32, start_pos: i64, count: i32) -> Result<Vec<Rate>> {
-        let pipe = self.pipe()?;
-        // 根据go-mt5源码，命令代码108，参数使用u32编码
-        let cmd = 108;
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&encode_string(symbol));
-        data.extend_from_slice(&(timeframe as u32).to_le_bytes());
-        data.extend_from_slice(&(start_pos as u32).to_le_bytes());
-        data.extend_from_slice(&(count as u32).to_le_bytes());
-
-        let resp = pipe.send(cmd, &data)?;
-        parse_rates_response(&resp)
-    }
-
-    pub fn copy_rates_from(&self, symbol: &str, timeframe: i32, date_from: i64, count: i32) -> Result<Vec<Rate>> {
-        let pipe = self.pipe()?;
-        let cmd = 106;
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&encode_string(symbol));
-        data.extend_from_slice(&(timeframe as u32).to_le_bytes());
-        data.extend_from_slice(&date_from.to_le_bytes());
-        data.extend_from_slice(&(count as u32).to_le_bytes());
-
-        let resp = pipe.send(cmd, &data)?;
-        parse_rates_response(&resp)
-    }
-
-    pub fn copy_rates_range(&self, symbol: &str, timeframe: i32, date_from: i64, date_to: i64) -> Result<Vec<Rate>> {
-        let pipe = self.pipe()?;
-        let cmd = 107;
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&encode_string(symbol));
-        data.extend_from_slice(&(timeframe as u32).to_le_bytes());
-        data.extend_from_slice(&date_from.to_le_bytes());
-        data.extend_from_slice(&date_to.to_le_bytes());
-
-        let resp = pipe.send(cmd, &data)?;
-        parse_rates_response(&resp)
-    }
-
-    pub fn copy_ticks_from(&self, symbol: &str, from: i64, count: i32, flags: i32) -> Result<Vec<Tick>> {
-        let pipe = self.pipe()?;
-        let cmd = 104;
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&encode_string(symbol));
-        data.extend_from_slice(&from.to_le_bytes());
-        data.extend_from_slice(&(count as u32).to_le_bytes());
-        data.extend_from_slice(&(flags as u32).to_le_bytes());
-
-        let resp = pipe.send(cmd, &data)?;
-        parse_ticks_response(&resp)
-    }
-
-    pub fn copy_ticks_range(&self, symbol: &str, from: i64, to: i64, flags: i32) -> Result<Vec<Tick>> {
-        let pipe = self.pipe()?;
-        let cmd = 105;
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&encode_string(symbol));
-        data.extend_from_slice(&from.to_le_bytes());
-        data.extend_from_slice(&to.to_le_bytes());
-        data.extend_from_slice(&(flags as u32).to_le_bytes());
-
-        let resp = pipe.send(cmd, &data)?;
-        parse_ticks_response(&resp)
     }
 
     pub fn history_deals_total(&self, from: i64, to: i64) -> Result<i64> {
-        let pipe = self.pipe()?;
-        let cmd = 150;
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&from.to_le_bytes());
-        data.extend_from_slice(&to.to_le_bytes());
-
-        let resp = pipe.send(cmd, &data)?;
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let total = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        Ok(total as i64)
+        decode::total(
+            &self.call(cmd::HISTORY_DEALS_TOTAL, Self::range_writer(from, to))?,
+            "history deals total",
+        )
     }
 
-    pub fn history_deals_get(&self, from: i64, to: i64) -> Result<Vec<TradeDeal>> {
-        let pipe = self.pipe()?;
-        let cmd = 151;
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&from.to_le_bytes());
-        data.extend_from_slice(&to.to_le_bytes());
-
-        let resp = pipe.send(cmd, &data)?;
-        parse_deals_response(&resp)
+    pub fn history_deals_get(
+        &self,
+        from: i64,
+        to: i64,
+        filter: Filter<'_>,
+    ) -> Result<Vec<TradeDeal>> {
+        let base = [
+            cmd::HISTORY_DEALS_GET,
+            cmd::HISTORY_DEALS_GET_BY_SYMBOL,
+            cmd::HISTORY_DEALS_GET_BY_TICKET,
+        ];
+        let resp = self.history_call(base, from, to, filter)?;
+        match filter {
+            Filter::Ticket(_) => decode::deal_by_ticket(&resp),
+            Filter::Symbol(s) => Ok(decode::deals(&resp)?
+                .into_iter()
+                .filter(|d| d.symbol == s)
+                .collect()),
+            Filter::All => decode::deals(&resp),
+        }
     }
 
     pub fn history_orders_total(&self, from: i64, to: i64) -> Result<i64> {
-        let pipe = self.pipe()?;
-        let cmd = 140;
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&from.to_le_bytes());
-        data.extend_from_slice(&to.to_le_bytes());
-
-        let resp = pipe.send(cmd, &data)?;
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let total = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        Ok(total as i64)
+        decode::total(
+            &self.call(cmd::HISTORY_ORDERS_TOTAL, Self::range_writer(from, to))?,
+            "history orders total",
+        )
     }
 
-    pub fn history_orders_get(&self, from: i64, to: i64) -> Result<Vec<TradeOrder>> {
-        let pipe = self.pipe()?;
-        let cmd = 141;
+    pub fn history_orders_get(
+        &self,
+        from: i64,
+        to: i64,
+        filter: Filter<'_>,
+    ) -> Result<Vec<TradeOrder>> {
+        let base = [
+            cmd::HISTORY_ORDERS_GET,
+            cmd::HISTORY_ORDERS_GET_BY_SYMBOL,
+            cmd::HISTORY_ORDERS_GET_BY_TICKET,
+        ];
+        let resp = self.history_call(base, from, to, filter)?;
+        match filter {
+            Filter::Ticket(_) => decode::order_by_ticket(&resp),
+            Filter::Symbol(s) => Ok(decode::orders(&resp)?
+                .into_iter()
+                .filter(|o| o.symbol == s)
+                .collect()),
+            Filter::All => decode::orders(&resp),
+        }
+    }
 
-        let mut data = Vec::new();
-        data.extend_from_slice(&from.to_le_bytes());
-        data.extend_from_slice(&to.to_le_bytes());
+    // ---- market book -------------------------------------------------------
 
-        let resp = pipe.send(cmd, &data)?;
-        parse_orders_response(&resp)
+    fn status_call(&self, cmd: u32, symbol: &str) -> Result<bool> {
+        let resp = self.call(cmd, Self::symbol_writer(symbol))?;
+        if resp.is_empty() {
+            return Ok(true);
+        }
+        decode::total(&resp, "status").map(|s| s == 0)
     }
 
     pub fn market_book_add(&self, symbol: &str) -> Result<bool> {
-        let pipe = self.pipe()?;
-        let cmd = 191;
-
-        let data = encode_string(symbol);
-        let resp = pipe.send(cmd, &data)?;
-        
-        if resp.is_empty() {
-            return Ok(true);
-        }
-        
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        Ok(status == 0)
+        self.status_call(cmd::MARKET_BOOK_ADD, symbol)
     }
 
     pub fn market_book_get(&self, symbol: &str) -> Result<Vec<BookInfo>> {
-        let pipe = self.pipe()?;
-        let cmd = 193;
-
-        let data = encode_string(symbol);
-        let resp = pipe.send(cmd, &data)?;
-        parse_book_response(&resp)
+        decode::book(&self.call(cmd::MARKET_BOOK_GET, Self::symbol_writer(symbol))?)
     }
 
     pub fn market_book_release(&self, symbol: &str) -> Result<bool> {
-        let pipe = self.pipe()?;
-        let cmd = 192;
-
-        let data = encode_string(symbol);
-        let resp = pipe.send(cmd, &data)?;
-        
-        if resp.is_empty() {
-            return Ok(true);
-        }
-        
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
-        }
-
-        let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        Ok(status == 0)
+        self.status_call(cmd::MARKET_BOOK_RELEASE, symbol)
     }
 
-    /// 计算订单所需保证金（本地计算，不使用IPC）
-    /// 根据Python测试验证的公式：margin = volume × price × margin_initial / 4
-    pub fn order_calc_margin(&self, _action: i32, symbol: &str, volume: f64, price: f64) -> Result<f64> {
-        // 获取symbol info以获取margin_initial
-        let symbol_info = self.symbol_info(symbol)?;
-        
-        // 根据Python测试验证的公式计算
-        // margin = volume × price × margin_initial / 4
-        let margin_initial = symbol_info.unwrap().margin_initial;
-        let margin = volume * price * margin_initial / 4.0;
-        
-        Ok(margin)
+    // ---- trading -----------------------------------------------------------
+
+    fn require_symbol(&self, symbol: &str) -> Result<SymbolInfo> {
+        self.symbol_info(symbol)?
+            .ok_or_else(|| Mt5Error::InvalidRequest(format!("unknown symbol: {symbol}")))
     }
 
-    /// 计算订单预期利润（本地计算，不使用IPC）
-    /// 公式：profit = volume × (price_close - price_open) × contract_size
-    pub fn order_calc_profit(&self, _action: i32, symbol: &str, volume: f64, price_open: f64, price_close: f64) -> Result<f64> {
-        // 获取symbol info以获取contract_size
-        let symbol_info = self.symbol_info(symbol)?;
-        
-        // 计算利润
-        let profit = volume * (price_close - price_open) * symbol_info.unwrap().trade_contract_size;
-        
-        Ok(profit)
-    }
-
-    // TODO: 未实现 - order_check
-    // Python: mt5.order_check(request)
-    // 功能：检查交易订单是否有效，返回检查结果
-    // 需要实现：构建TradeRequest结构，发送cmd到MT5，解析TradeCheckResult响应
-    // pub fn order_check(&self, request: &TradeRequest) -> Result<TradeCheckResult> {
-    //     unimplemented!()
-    // }
-
-    // TODO: 未实现 - order_send
-    // Python: mt5.order_send(request)
-    // 功能：发送交易订单到MT5终端执行
-    // 需要实现：构建TradeRequest结构，发送cmd到MT5，解析TradeResult响应
-    // pub fn order_send(&self, request: &TradeRequest) -> Result<TradeResult> {
-    //     unimplemented!()
-    // }
-
-    pub fn last_error(&self) -> Result<(i32, String)> {
-        let pipe = self.pipe()?;
-        let cmd = 3;
-
-        let resp = pipe.send(cmd, &[])?;
-        if resp.len() < 4 {
-            return Err(Mt5Error::InvalidResponse("Response too short".into()));
+    /// Required margin, computed locally: `volume 脳 price 脳 margin_initial / 4`.
+    ///
+    /// Commands 202/203 close the pipe on MT5 build 5836+, so this keeps the
+    /// local formula from earlier mt5-rs releases.
+    pub fn order_calc_margin(
+        &self,
+        _order_type: OrderType,
+        symbol: &str,
+        volume: f64,
+        price: f64,
+    ) -> Result<f64> {
+        let info = self.require_symbol(symbol)?;
+        if info.margin_initial > 0.0 {
+            return Ok(volume * price * info.margin_initial / 4.0);
         }
+        // Many brokers (e.g. Exness) leave margin_initial at 0: fall back to
+        // the forex/CFD formula `volume 脳 contract 脳 price / leverage`.
+        let leverage = self.account_info()?.leverage.max(1) as f64;
+        Ok(volume * info.trade_contract_size * price / leverage)
+    }
 
-        let mut reader = Reader::new(&resp);
-        let code = reader.read_i32();
-        let message = reader.read_string();
+    /// Expected profit, computed locally:
+    /// `volume 脳 (price_close 鈭?price_open) 脳 contract_size`, sign-flipped for sells.
+    pub fn order_calc_profit(
+        &self,
+        order_type: OrderType,
+        symbol: &str,
+        volume: f64,
+        price_open: f64,
+        price_close: f64,
+    ) -> Result<f64> {
+        let info = self.require_symbol(symbol)?;
+        let diff = price_close - price_open;
+        let signed = match order_type {
+            OrderType::Sell
+            | OrderType::SellLimit
+            | OrderType::SellStop
+            | OrderType::SellStopLimit => -diff,
+            _ => diff,
+        };
+        Ok(volume * signed * info.trade_contract_size)
+    }
 
-        Ok((code, message))
+    pub fn order_check(&self, request: &TradeRequest) -> Result<CheckResult> {
+        let w = encode_trade_request(request)?;
+        decode::check_result(&self.call(cmd::ORDER_CHECK, w)?)
+    }
+
+    pub fn order_send(&self, request: &TradeRequest) -> Result<TradeResult> {
+        let w = encode_trade_request(request)?;
+        decode::trade_result(&self.call(cmd::ORDER_SEND, w)?)
     }
 }
 
-fn parse_positions_response(data: &[u8]) -> Result<Vec<TradePosition>> {
-    if data.len() < 4 {
-        return Err(Mt5Error::InvalidResponse("Response too short".into()));
-    }
-
-    let mut reader = Reader::new(data);
-    let count = reader.read_u32() as usize;
-
-    let mut positions = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        let ticket = reader.read_i64();
-        let time = reader.read_i64();
-        let time_msc = reader.read_i64();
-        let time_update = reader.read_i64();
-        let time_update_msc = reader.read_i64();
-        let r#type = reader.read_u32() as i32;
-        let magic = reader.read_i64();
-        let identifier = reader.read_i64();
-        let reason = reader.read_u32() as i32;
-        let volume = reader.read_f64();
-        let price_open = reader.read_f64();
-        let price_current = reader.read_f64();
-        let price_sl = reader.read_f64();
-        let price_tp = reader.read_f64();
-        let swap = reader.read_f64();
-        let profit = reader.read_f64();
-        let symbol = reader.read_fixed_string(64);
-        let comment = reader.read_fixed_string(64);
-        let external_id = reader.read_fixed_string(64);
-
-        if reader.has_error() {
-            break;
-        }
-
-        positions.push(TradePosition {
-            ticket,
-            time,
-            time_msc,
-            time_update,
-            time_update_msc,
-            r#type,
-            magic,
-            identifier,
-            reason,
-            volume,
-            price_open,
-            price_current,
-            price_sl,
-            price_tp,
-            swap,
-            profit,
-            symbol,
-            comment,
-            external_id,
-        });
-    }
-
-    Ok(positions)
-}
-
-fn parse_orders_response(data: &[u8]) -> Result<Vec<TradeOrder>> {
-    if data.len() < 4 {
-        return Err(Mt5Error::InvalidResponse("Response too short".into()));
-    }
-
-    let mut reader = Reader::new(data);
-    let count = reader.read_u32() as usize;
-
-    let mut orders = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        let ticket = reader.read_i64();
-        let time_setup = reader.read_i64();
-        let time_setup_msc = reader.read_i64();
-        let time_done = reader.read_i64();
-        let time_done_msc = reader.read_i64();
-        let time_expiration = reader.read_i64();
-        let r#type = reader.read_u32() as i32;
-        let type_time = reader.read_u32() as i32;
-        let type_filling = reader.read_u32() as i32;
-        let state = reader.read_u32() as i32;
-        let magic = reader.read_i64();
-        let position_id = reader.read_i64();
-        let position_by_id = reader.read_i64();
-        let reason = reader.read_u32() as i32;
-        let volume_initial = reader.read_f64();
-        let volume_current = reader.read_f64();
-        let price_open = reader.read_f64();
-        let price_current = reader.read_f64();
-        let price_sl = reader.read_f64();
-        let price_tp = reader.read_f64();
-        let price_stoplimit = reader.read_f64();
-        let symbol = reader.read_fixed_string(64);
-        let comment = reader.read_fixed_string(64);
-        let external_id = reader.read_fixed_string(64);
-
-        if reader.has_error() {
-            break;
-        }
-
-        orders.push(TradeOrder {
-            ticket,
-            time_setup,
-            time_setup_msc,
-            time_done,
-            time_done_msc,
-            time_expiration,
-            r#type,
-            type_time,
-            type_filling,
-            state,
-            magic,
-            position_id,
-            position_by_id,
-            reason,
-            volume_initial,
-            volume_current,
-            price_open,
-            price_current,
-            price_sl,
-            price_tp,
-            price_stoplimit,
-            symbol,
-            comment,
-            external_id,
-        });
-    }
-
-    Ok(orders)
-}
-
-fn parse_deals_response(data: &[u8]) -> Result<Vec<TradeDeal>> {
-    if data.len() < 4 {
-        return Err(Mt5Error::InvalidResponse("Response too short".into()));
-    }
-
-    let mut reader = Reader::new(data);
-    let count = reader.read_u32() as usize;
-
-    let mut deals = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        let ticket = reader.read_i64();
-        let order = reader.read_i64();
-        let time = reader.read_i64();
-        let time_msc = reader.read_i64();
-        let r#type = reader.read_u32() as i32;
-        let entry = reader.read_u32() as i32;
-        let magic = reader.read_i64();
-        let position_id = reader.read_i64();
-        let reason = reader.read_u32() as i32;
-        let volume = reader.read_f64();
-        let price = reader.read_f64();
-        let commission = reader.read_f64();
-        let swap = reader.read_f64();
-        let profit = reader.read_f64();
-        let fee = reader.read_f64();
-        let symbol = reader.read_fixed_string(64);
-        let comment = reader.read_fixed_string(64);
-        let external_id = reader.read_fixed_string(64);
-
-        if reader.has_error() {
-            break;
-        }
-
-        deals.push(TradeDeal {
-            ticket,
-            order,
-            time,
-            time_msc,
-            r#type,
-            entry,
-            magic,
-            position_id,
-            reason,
-            volume,
-            price,
-            commission,
-            swap,
-            profit,
-            fee,
-            symbol,
-            comment,
-            external_id,
-        });
-    }
-
-    Ok(deals)
-}
-
-fn parse_rates_response(data: &[u8]) -> Result<Vec<Rate>> {
-    if data.len() < 4 {
-        return Err(Mt5Error::InvalidResponse("Response too short".into()));
-    }
-
-    let mut reader = Reader::new(data);
-    let count = reader.read_u32() as usize;
-
-    let mut rates = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        let time = reader.read_i64();
-        let open = reader.read_f64();
-        let high = reader.read_f64();
-        let low = reader.read_f64();
-        let close = reader.read_f64();
-        let tick_volume = reader.read_u64();
-        let spread = reader.read_i32();
-        let real_volume = reader.read_u64();
-
-        if reader.has_error() {
-            break;
-        }
-
-        rates.push(Rate {
-            time,
-            open,
-            high,
-            low,
-            close,
-            tick_volume,
-            spread,
-            real_volume,
-        });
-    }
-
-    Ok(rates)
-}
-
-fn parse_ticks_response(data: &[u8]) -> Result<Vec<Tick>> {
-    if data.len() < 4 {
-        return Err(Mt5Error::InvalidResponse("Response too short".into()));
-    }
-
-    let mut reader = Reader::new(data);
-    let count = reader.read_u32() as usize;
-
-    let mut ticks = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        let time = reader.read_i64();
-        let bid = reader.read_f64();
-        let ask = reader.read_f64();
-        let last = reader.read_f64();
-        let volume = reader.read_u64();
-        let time_msc = reader.read_i64();
-        let flags = reader.read_u32();
-        let volume_real = reader.read_f64();
-
-        if reader.has_error() {
-            break;
-        }
-
-        ticks.push(Tick {
-            time,
-            bid,
-            ask,
-            last,
-            volume,
-            time_msc,
-            flags,
-            volume_real,
-        });
-    }
-
-    Ok(ticks)
-}
-
-fn parse_book_response(data: &[u8]) -> Result<Vec<BookInfo>> {
-    if data.len() < 4 {
-        return Err(Mt5Error::InvalidResponse("Response too short".into()));
-    }
-
-    let mut reader = Reader::new(data);
-    let count = reader.read_u32() as usize;
-
-    let mut books = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        let r#type = reader.read_i64();
-        let price = reader.read_f64();
-        let volume = reader.read_i64();
-        let volume_real = reader.read_f64();
-
-        if reader.has_error() {
-            break;
-        }
-
-        books.push(BookInfo {
-            r#type,
-            price,
-            volume,
-            volume_real,
-        });
-    }
-
-    Ok(books)
-}
-
-fn encode_string(s: &str) -> Vec<u8> {
-    let chars: Vec<u16> = s.encode_utf16().collect();
-    let mut data = Vec::with_capacity(4 + chars.len() * 2);
-    data.extend_from_slice(&(chars.len() as u32).to_le_bytes());
-    for c in chars {
-        data.extend_from_slice(&c.to_le_bytes());
-    }
-    data
-}
-
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    error: bool,
-}
-
-impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            pos: 0,
-            error: false,
-        }
-    }
-
-    fn has_error(&self) -> bool {
-        self.error
-    }
-
-    fn read_i64(&mut self) -> i64 {
-        if self.error || self.pos + 8 > self.data.len() {
-            self.error = true;
-            return 0;
-        }
-        let bytes = [
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-            self.data[self.pos + 4],
-            self.data[self.pos + 5],
-            self.data[self.pos + 6],
-            self.data[self.pos + 7],
-        ];
-        self.pos += 8;
-        i64::from_le_bytes(bytes)
-    }
-
-    fn read_u64(&mut self) -> u64 {
-        if self.error || self.pos + 8 > self.data.len() {
-            self.error = true;
-            return 0;
-        }
-        let bytes = [
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-            self.data[self.pos + 4],
-            self.data[self.pos + 5],
-            self.data[self.pos + 6],
-            self.data[self.pos + 7],
-        ];
-        self.pos += 8;
-        u64::from_le_bytes(bytes)
-    }
-
-    fn read_i32(&mut self) -> i32 {
-        if self.error || self.pos + 4 > self.data.len() {
-            self.error = true;
-            return 0;
-        }
-        let bytes = [
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-        ];
-        self.pos += 4;
-        i32::from_le_bytes(bytes)
-    }
-
-    fn read_u32(&mut self) -> u32 {
-        if self.error || self.pos + 4 > self.data.len() {
-            self.error = true;
-            return 0;
-        }
-        let bytes = [
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-        ];
-        self.pos += 4;
-        u32::from_le_bytes(bytes)
-    }
-
-    fn read_f64(&mut self) -> f64 {
-        if self.error || self.pos + 8 > self.data.len() {
-            self.error = true;
-            return 0.0;
-        }
-        let bytes = [
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-            self.data[self.pos + 4],
-            self.data[self.pos + 5],
-            self.data[self.pos + 6],
-            self.data[self.pos + 7],
-        ];
-        self.pos += 8;
-        f64::from_le_bytes(bytes)
-    }
-
-    fn read_bool(&mut self) -> bool {
-        self.read_i64() != 0
-    }
-
-    fn read_bool1(&mut self) -> bool {
-        if self.error || self.pos + 1 > self.data.len() {
-            self.error = true;
-            return false;
-        }
-        let b = self.data[self.pos];
-        self.pos += 1;
-        b != 0
-    }
-
-    fn read_string(&mut self) -> String {
-        if self.error || self.pos + 4 > self.data.len() {
-            self.error = true;
-            return String::new();
-        }
-        let char_count = self.read_i32() as usize;
-        let byte_count = char_count * 2;
-        if self.pos + byte_count > self.data.len() {
-            self.error = true;
-            return String::new();
-        }
-        let mut chars = Vec::with_capacity(char_count);
-        for _ in 0..char_count {
-            let c = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
-            self.pos += 2;
-            chars.push(c);
-        }
-        String::from_utf16_lossy(&chars)
-    }
-
-    fn read_fixed_string(&mut self, slot_bytes: usize) -> String {
-        if self.error || self.pos + slot_bytes > self.data.len() {
-            self.error = true;
-            return String::new();
-        }
-        let end = self.pos + slot_bytes;
-        let buf = &self.data[self.pos..end];
-
-        let mut chars = Vec::with_capacity(slot_bytes / 2);
-        let mut i = 0;
-        while i + 1 < buf.len() {
-            let c = u16::from_le_bytes([buf[i], buf[i + 1]]);
-            if c == 0 {
-                break;
+/// Client-side sanity checks, matching go-mt5 `TradeRequest.Validate`.
+pub fn validate_trade_request(r: &TradeRequest) -> Result<()> {
+    let bad = |m: &str| Err(Mt5Error::InvalidRequest(m.into()));
+    match r.action {
+        TradeAction::Deal | TradeAction::Pending => {
+            if r.symbol.is_empty() {
+                return bad("symbol required");
             }
-            chars.push(c);
-            i += 2;
+            if r.volume.is_nan() || r.volume <= 0.0 {
+                return bad("volume must be positive");
+            }
+            if r.action == TradeAction::Deal && r.price < 0.0 {
+                return bad("price must be non-negative for deal");
+            }
+            if r.action == TradeAction::Pending && (r.price.is_nan() || r.price <= 0.0) {
+                return bad("price must be positive for pending order");
+            }
         }
-        self.pos = end;
-        String::from_utf16_lossy(&chars)
+        TradeAction::Sltp => {
+            if r.position == 0 {
+                return bad("position required for SLTP");
+            }
+            if r.sl == 0.0 && r.tp == 0.0 {
+                return bad("SL or TP required for SLTP");
+            }
+        }
+        TradeAction::Modify | TradeAction::Remove => {
+            if r.order == 0 {
+                return bad("order ticket required");
+            }
+        }
+        TradeAction::CloseBy => {
+            if r.position == 0 || r.position_by == 0 {
+                return bad("position and position_by required for close-by");
+            }
+        }
     }
+    Ok(())
 }
 
-fn read_string_at_offset(data: &[u8], offset: usize) -> String {
-    if offset >= data.len() {
-        return String::new();
+fn encode_trade_request(r: &TradeRequest) -> Result<Writer> {
+    validate_trade_request(r)?;
+    let mut w = Writer::new();
+    w.u32(r.action.raw())
+        .i64(r.magic)
+        .i64(r.order)
+        .fixed_string(&r.symbol, TRADE_REQUEST_SLOT_BYTES)
+        .f64(r.volume)
+        .f64(r.price)
+        .f64(r.stoplimit)
+        .f64(r.sl)
+        .f64(r.tp)
+        .u64(r.deviation)
+        .u32(r.r#type.raw())
+        .u32(r.type_filling.raw())
+        .u32(r.type_time.raw())
+        .i64(r.expiration)
+        .fixed_string(&r.comment, TRADE_REQUEST_SLOT_BYTES)
+        .i64(r.position)
+        .i64(r.position_by);
+    Ok(w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enums::OrderType;
+
+    #[test]
+    fn trade_request_is_232_bytes() {
+        let mut req = TradeRequest::new(TradeAction::Deal, "XAUUSD");
+        req.volume = 0.1;
+        req.r#type = OrderType::Sell;
+        let bytes = encode_trade_request(&req).unwrap().into_bytes();
+        assert_eq!(bytes.len(), 232);
+        assert_eq!(&bytes[0..4], &1u32.to_le_bytes());
     }
-    
-    let mut chars = Vec::new();
-    let mut pos = offset;
-    while pos + 1 < data.len() {
-        let c = u16::from_le_bytes([data[pos], data[pos + 1]]);
-        pos += 2;
-        if c == 0 {
-            break;
-        }
-        chars.push(c);
+
+    #[test]
+    fn invalid_requests_are_rejected() {
+        let req = TradeRequest::new(TradeAction::Deal, "XAUUSD");
+        assert!(encode_trade_request(&req).is_err());
+        let req = TradeRequest::new(TradeAction::Sltp, "XAUUSD");
+        assert!(validate_trade_request(&req).is_err());
     }
-    String::from_utf16_lossy(&chars)
 }

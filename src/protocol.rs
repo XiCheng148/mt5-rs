@@ -1,14 +1,13 @@
+use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
-    OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS, PROCESSENTRY32W,
-};
-use sha2::{Sha256, Digest};
 
 use crate::error::{Mt5Error, Result};
 
@@ -29,10 +28,7 @@ impl NamedPipeClient {
             }
         };
 
-        let pipe_name_wide: Vec<u16> = name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let pipe_name_wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
 
         unsafe {
             WaitNamedPipeW(pipe_name_wide.as_ptr(), 500);
@@ -61,11 +57,7 @@ impl NamedPipeClient {
     }
 
     pub fn send(&self, cmd: u32, data: &[u8]) -> Result<Vec<u8>> {
-        let total_len = 4 + data.len();
-        let mut request = Vec::with_capacity(8 + data.len());
-        request.extend_from_slice(&(total_len as u32).to_le_bytes());
-        request.extend_from_slice(&cmd.to_le_bytes());
-        request.extend_from_slice(data);
+        let request = crate::codec::encode_request(cmd, data);
 
         unsafe {
             let mut bytes_written = 0u32;
@@ -105,6 +97,13 @@ impl NamedPipeClient {
 
         let payload_len = u32::from_le_bytes(len_buf) as usize;
 
+        if payload_len > crate::codec::MAX_PAYLOAD {
+            return Err(Mt5Error::InvalidResponse(format!(
+                "Payload too large: {} bytes",
+                payload_len
+            )));
+        }
+
         if payload_len < 8 {
             return Err(Mt5Error::InvalidResponse(format!(
                 "Payload too small: {} bytes",
@@ -134,14 +133,9 @@ impl NamedPipeClient {
             }
         }
 
-        let _cmd_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-        let _success = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) != 0;
-
-        if payload.len() > 8 {
-            Ok(payload[8..].to_vec())
-        } else {
-            Ok(Vec::new())
-        }
+        let response = crate::codec::decode_response(payload)?;
+        let _ = (response.cmd, response.success);
+        Ok(response.data)
     }
 }
 
@@ -171,7 +165,10 @@ pub fn compute_pipe_name(terminal_path: &str) -> String {
     hasher.update(&buf);
     let result = hasher.finalize();
 
-    format!(r"\\.\pipe\MT5.Terminal.{}", hex::encode(result).to_uppercase())
+    format!(
+        r"\\.\pipe\MT5.Terminal.{}",
+        hex::encode(result).to_uppercase()
+    )
 }
 
 pub fn discover_mt5_pipe() -> String {
@@ -188,10 +185,7 @@ pub fn discover_mt5_pipe() -> String {
 }
 
 fn test_pipe_connection(pipe_name: &str) -> bool {
-    let pipe_name_wide: Vec<u16> = pipe_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let pipe_name_wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
 
     unsafe {
         WaitNamedPipeW(pipe_name_wide.as_ptr(), 500);
@@ -265,7 +259,7 @@ fn find_terminal64_paths() -> Result<Vec<String>> {
 
 fn get_process_path(pid: u32) -> Result<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle == std::ptr::null_mut() {
+    if handle.is_null() {
         return Err(Mt5Error::ConnectionFailed(format!(
             "Failed to open process {}",
             pid
