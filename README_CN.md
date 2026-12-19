@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let account = client.account_info()?;
     println!("Balance: {}", account.balance);
     println!("Equity: {}", account.equity);
-    println!("Margin Free: {}", account.margin_free);
+    println!("Margin Free: {}", account.free_margin);
     
     Ok(())
 }
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 |------|------|
 | `symbol_info(symbol)` | 获取品种信息 |
 | `symbol_info_tick(symbol)` | 获取品种当前报价 |
-| `symbols_get()` | 获取所有可用品种 |
+| `symbols_get(group)` | 获取所有品种，或按分组掩码筛选（`Some("*USD*")`） |
 | `symbol_select(symbol, enable)` | 在市场报价中选择/取消选择品种 |
 
 ### 行情数据
@@ -70,26 +70,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `copy_rates_from_pos(symbol, timeframe, start_pos, count)` | 从指定位置复制K线 |
 | `copy_rates_from(symbol, timeframe, date_from, count)` | 从指定日期复制K线 |
 | `copy_rates_range(symbol, timeframe, date_from, date_to)` | 复制指定范围的K线 |
-| `copy_ticks_from(symbol, from, count, flags)` | 从指定时间复制Tick |
-| `copy_ticks_range(symbol, from, to, flags)` | 复制指定范围的Tick |
+| `copy_ticks_from(symbol, date_from, count, flags)` | 从指定时间复制Tick |
+| `copy_ticks_range(symbol, date_from, date_to, flags)` | 复制指定范围的Tick |
+
+`timeframe` 为 `Timeframe` 枚举，`flags` 为 `CopyTicksFlag` 枚举。日期均为 Unix 秒；Tick 日期在发送时换算为毫秒。
 
 ### 持仓与订单
 
 | 函数 | 描述 |
 |------|------|
 | `positions_total()` | 获取未平仓持仓总数 |
-| `positions_get(symbol)` | 获取未平仓持仓 |
+| `positions_get(filter)` | 获取未平仓持仓（`Filter::All` / `Symbol` / `Ticket`） |
 | `orders_total()` | 获取挂单总数 |
-| `orders_get(symbol)` | 获取挂单 |
+| `orders_get(filter)` | 获取挂单（`Filter::All` / `Symbol` / `Ticket`） |
 
 ### 历史数据
 
 | 函数 | 描述 |
 |------|------|
 | `history_deals_total(from, to)` | 获取指定范围内成交总数 |
-| `history_deals_get(from, to)` | 获取指定范围内成交记录 |
+| `history_deals_get(from, to, filter)` | 获取指定范围内成交记录 |
 | `history_orders_total(from, to)` | 获取指定范围内订单总数 |
-| `history_orders_get(from, to)` | 获取指定范围内订单记录 |
+| `history_orders_get(from, to, filter)` | 获取指定范围内订单记录 |
 
 ### 市场深度
 
@@ -103,15 +105,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 函数 | 描述 |
 |------|------|
-| `order_calc_margin(action, symbol, volume, price)` | 计算所需保证金（本地计算） |
-| `order_calc_profit(action, symbol, volume, price_open, price_close)` | 计算预期利润（本地计算） |
+| `order_calc_margin(order_type, symbol, volume, price)` | 计算所需保证金（本地计算） |
+| `order_calc_profit(order_type, symbol, volume, price_open, price_close)` | 计算预期利润（本地计算，卖单取反） |
 
-### 未实现
+### 交易
 
-| 函数 | 状态 |
+| 函数 | 描述 |
 |------|------|
-| `order_check(request)` | TODO - 检查交易请求有效性 |
-| `order_send(request)` | TODO - 发送交易请求到 MT5 |
+| `order_check(&request)` | 检查 `TradeRequest`，返回 `CheckResult` |
+| `order_send(&request)` | 发送 `TradeRequest`，返回 `TradeResult` |
+| `validate_trade_request(&request)` | 客户端预校验（上面两个函数会自动调用） |
 
 ## 实现说明
 

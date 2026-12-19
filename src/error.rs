@@ -22,6 +22,12 @@ pub enum Mt5Error {
 
     #[error("Not supported: {0}")]
     NotSupported(String),
+
+    #[error("Decode error: {0}")]
+    Decode(String),
+
+    #[error("Invalid request: {0}")]
+    InvalidRequest(String),
 }
 
 pub type Result<T> = std::result::Result<T, Mt5Error>;

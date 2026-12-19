@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let account = client.account_info()?;
     println!("Balance: {}", account.balance);
     println!("Equity: {}", account.equity);
-    println!("Margin Free: {}", account.margin_free);
+    println!("Margin Free: {}", account.free_margin);
     
     Ok(())
 }
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 |----------|-------------|
 | `symbol_info(symbol)` | Get symbol information |
 | `symbol_info_tick(symbol)` | Get current tick for symbol |
-| `symbols_get()` | Get all available symbols |
+| `symbols_get(group)` | Get all symbols, or those matching a group mask (`Some("*USD*")`) |
 | `symbol_select(symbol, enable)` | Select/deselect symbol in Market Watch |
 
 ### Market Data
@@ -70,26 +70,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `copy_rates_from_pos(symbol, timeframe, start_pos, count)` | Copy bars from position |
 | `copy_rates_from(symbol, timeframe, date_from, count)` | Copy bars from date |
 | `copy_rates_range(symbol, timeframe, date_from, date_to)` | Copy bars in range |
-| `copy_ticks_from(symbol, from, count, flags)` | Copy ticks from time |
-| `copy_ticks_range(symbol, from, to, flags)` | Copy ticks in range |
+| `copy_ticks_from(symbol, date_from, count, flags)` | Copy ticks from time |
+| `copy_ticks_range(symbol, date_from, date_to, flags)` | Copy ticks in range |
+
+`timeframe` is a `Timeframe` enum, `flags` is a `CopyTicksFlag` enum. All dates are Unix seconds; tick dates are converted to milliseconds on the wire.
 
 ### Positions & Orders
 
 | Function | Description |
 |----------|-------------|
 | `positions_total()` | Get total number of open positions |
-| `positions_get(symbol)` | Get open positions |
+| `positions_get(filter)` | Get open positions (`Filter::All` / `Symbol` / `Ticket`) |
 | `orders_total()` | Get total number of pending orders |
-| `orders_get(symbol)` | Get pending orders |
+| `orders_get(filter)` | Get pending orders (`Filter::All` / `Symbol` / `Ticket`) |
 
 ### History
 
 | Function | Description |
 |----------|-------------|
 | `history_deals_total(from, to)` | Get total number of deals in range |
-| `history_deals_get(from, to)` | Get deals in range |
+| `history_deals_get(from, to, filter)` | Get deals in range |
 | `history_orders_total(from, to)` | Get total number of orders in range |
-| `history_orders_get(from, to)` | Get orders in range |
+| `history_orders_get(from, to, filter)` | Get orders in range |
 
 ### Market Depth
 
@@ -103,15 +105,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Function | Description |
 |----------|-------------|
-| `order_calc_margin(action, symbol, volume, price)` | Calculate required margin (local calculation) |
-| `order_calc_profit(action, symbol, volume, price_open, price_close)` | Calculate expected profit (local calculation) |
+| `order_calc_margin(order_type, symbol, volume, price)` | Calculate required margin (local calculation) |
+| `order_calc_profit(order_type, symbol, volume, price_open, price_close)` | Calculate expected profit (local calculation, sign-flipped for sells) |
 
-### Not Implemented
+### Trading
 
-| Function | Status |
-|----------|--------|
-| `order_check(request)` | TODO - Check trade request validity |
-| `order_send(request)` | TODO - Send trade request to MT5 |
+| Function | Description |
+|----------|-------------|
+| `order_check(&request)` | Check a `TradeRequest`, returns `CheckResult` |
+| `order_send(&request)` | Send a `TradeRequest`, returns `TradeResult` |
+| `validate_trade_request(&request)` | Client-side sanity check (run automatically by the two above) |
 
 ## Implementation Notes
 
